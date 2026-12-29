@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { test } from 'node:test';
+import { Transport } from '../src/client.js';
 import { Irnoti, IrnotiApiError, parseWebhook, verifyWebhook } from '../src/index.js';
 
 type Call = { url: string; method: string; headers: Record<string, string>; body: unknown };
@@ -94,4 +95,32 @@ test('webhook verification', () => {
   assert.ok(!verifyWebhook(body, sign(now - 3600), 'whsec'));
   assert.ok(!verifyWebhook(body, 'junk', 'whsec'));
   assert.throws(() => parseWebhook(body, 'junk', 'whsec'));
+});
+
+function scripted(...replies: Array<[number, Record<string, string>?]>) {
+  let n = 0;
+  const fetchStub = (async () => {
+    const [status, headers] = replies[Math.min(n++, replies.length - 1)];
+    return new Response('{}', { status, headers });
+  }) as unknown as typeof fetch;
+  const options = { apiKey: 'irn_test_x', fetch: fetchStub };
+  return { count: () => n, api: new Irnoti(options), raw: new Transport(options) };
+}
+
+test('retries: a short 429 is waited out, a long one is not', async () => {
+  const short = scripted([429, { 'retry-after': '0' }], [200]);
+  await short.api.sms.send({ to: '0912', text: 'x' });
+  assert.equal(short.count(), 2);
+  const long = scripted([429, { 'retry-after': '3600' }]);
+  await assert.rejects(long.api.sms.send({ to: '0912', text: 'x' }), IrnotiApiError);
+  assert.equal(long.count(), 1);
+});
+
+test('retries: a 5xx is repeated only where the key is honoured', async () => {
+  const send = scripted([503], [200]);
+  await send.api.sms.send({ to: '0912', text: 'x', idempotencyKey: 'k1' });
+  assert.equal(send.count(), 2);
+  const other = scripted([503]);
+  await assert.rejects(other.raw.request('POST', '/phonebook/groups', { headers: { 'Idempotency-Key': 'k1' } }), IrnotiApiError);
+  assert.equal(other.count(), 1);
 });

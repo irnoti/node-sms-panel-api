@@ -14,6 +14,12 @@ export interface ClientOptions {
 
 export type Query = Record<string, string | number | boolean | undefined | null>;
 
+/** the only POST endpoints where the server deduplicates on Idempotency-Key. */
+const IDEMPOTENT_PATHS = /^\/(sms\/(send|pattern|sos)|project-sms\/(send|pattern)|email\/send|botbuilder\/bots\/[^\/]+\/(send|otp)|number-banks\/send|video\/jobs)$/;
+
+/** A 429 asking for a longer wait than this (seconds) is returned to the caller instead. */
+const MAX_RETRY_AFTER = 10;
+
 /** Low-level transport; use the typed resources on {@link Irnoti} instead. */
 export class Transport {
   private readonly base: string;
@@ -32,16 +38,23 @@ export class Transport {
     if (opts.form) body = opts.form;
     else if (opts.body !== undefined) { headers['Content-Type'] = 'application/json'; body = JSON.stringify(opts.body); }
 
-    const retryable = method === 'GET' || 'Idempotency-Key' in headers;
-    const attempts = 1 + (retryable ? this.o.retries ?? 1 : 0);
+    // A network error or 5xx leaves the outcome unknown: only calls safe to repeat are sent again.
+    const repeatable = method === 'GET' || method === 'HEAD' || ('Idempotency-Key' in headers && IDEMPOTENT_PATHS.test(path));
+    const attempts = 1 + (this.o.retries ?? 1);
     let last: unknown;
     for (let i = 0; i < attempts; i++) {
       try {
         const res = await this.f(url, { method, headers, body, signal: AbortSignal.timeout(this.o.timeoutMs ?? 15_000) });
-        if (res.status >= 500 && i < attempts - 1) { last = new IrnotiApiError(`HTTP ${res.status}`, res.status, ''); continue; }
+        // A rate-limited request never ran, so any method may be sent again.
+        const after = res.headers.get('retry-after') ?? '';
+        if (res.status === 429 && i < attempts - 1 && /^\d+$/.test(after) && Number(after) <= MAX_RETRY_AFTER) {
+          await new Promise((done) => setTimeout(done, Number(after) * 1000));
+          continue;
+        }
+        if (res.status >= 500 && repeatable && i < attempts - 1) { last = new IrnotiApiError(`HTTP ${res.status}`, res.status, ''); continue; }
         return await this.unwrap<T>(res);
       } catch (e) {
-        if (e instanceof IrnotiApiError) throw e;
+        if (e instanceof IrnotiApiError || !repeatable) throw e;
         last = e;
       }
     }
